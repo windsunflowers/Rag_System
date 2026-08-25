@@ -2,6 +2,13 @@ from __future__ import annotations
 
 import os
 
+# 当前运行环境无法访问 huggingface.co，强制离线加载本地缓存的模型，
+# 避免 SentenceTransformer/CrossEncoder 构造时联网探 adapter_config.json 触发 10060 超时重试。
+# 用 setdefault：若外部（shell / .env）显式设置过，则尊重外部值（例如换机器时用镜像可置 0）。
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
 import chromadb
 import streamlit as st
 import torch
@@ -54,6 +61,18 @@ def load_resources() -> AppResources:
 
     db_client = chromadb.PersistentClient(path=PERSIST_DIR)
     collection = db_client.get_or_create_collection(name=VECTOR_COLLECTION_NAME)
+
+    # 部署就绪：HF Spaces / 容器等首次启动时，若医疗向量集合为空则自动建索引（幂等）。
+    # 本地已建好 chroma_db 时跳过；构建失败仅告警，不阻断应用启动（检索可能为空）。
+    try:
+        med_col = get_medical_collection()
+        if med_col.count() == 0:
+            print("[auto-build] 医疗向量集合为空，首次启动自动建索引（可能需要数分钟）...", flush=True)
+            from build_medical_index import build_index
+
+            build_index(resources)
+    except Exception as exc:
+        print(f"[auto-build] 建索引失败，应用仍启动但检索可能为空: {exc}", flush=True)
 
     return AppResources(
         client_ai=client_ai,

@@ -36,38 +36,47 @@ def add_batch(collection, embed_model, chunks, start_index: int, batch_size: int
     return end_index
 
 
-def main():
+def build_index(resources=None):
+    """构建/补齐医疗向量索引与 BM25 缓存。异常向上抛出，由调用方决定如何处理。
+
+    resources: 可选，传入已加载的 AppResources 以避免在 @st.cache_resource 执行期间重入调用 load_resources。
+    """
     start = time.time()
-    try:
-        print("[1/3] 加载模型与资源...", flush=True)
+    print("[1/3] 加载模型与资源...", flush=True)
+    if resources is None:
         resources = load_resources()
 
-        print("[2/3] 解析 medical.json...", flush=True)
-        t0 = time.time()
-        chunks = load_medical_chunks()
-        print(f"  子块数: {len(chunks)}, 耗时: {time.time() - t0:.1f}s", flush=True)
+    print("[2/3] 解析 medical.json...", flush=True)
+    t0 = time.time()
+    chunks = load_medical_chunks()
+    print(f"  子块数: {len(chunks)}, 耗时: {time.time() - t0:.1f}s", flush=True)
 
-        medical_collection = get_medical_collection()
-        current_count = medical_collection.count()
-        print(f"[3/3] 当前 collection 数量: {current_count}", flush=True)
+    medical_collection = get_medical_collection()
+    current_count = medical_collection.count()
+    print(f"[3/3] 当前 collection 数量: {current_count}", flush=True)
 
-        if current_count < len(chunks):
-            next_index = add_batch(medical_collection, resources.embed_model, chunks, current_count, batch_size=3000)
-            print(f"  已索引到 {next_index}/{len(chunks)}", flush=True)
-        else:
-            print("  所有向量已存在，开始构建 BM25 缓存...", flush=True)
-            child_texts = [item["child"] for item in chunks]
-            tokenized_corpus = [list(jieba.cut(text)) for text in child_texts]
-            bm25_engine = BM25Okapi(tokenized_corpus)
-            kb = KnowledgeBase(
-                chunks_data=chunks,
-                child_texts=child_texts,
-                bm25_engine=bm25_engine,
-            )
-            save_knowledge_base(kb, MEDICAL_COLLECTION_NAME, CACHE_DIR)
-            print("  BM25 缓存保存完成", flush=True)
+    if current_count < len(chunks):
+        next_index = add_batch(medical_collection, resources.embed_model, chunks, current_count, batch_size=3000)
+        print(f"  已索引到 {next_index}/{len(chunks)}", flush=True)
+    else:
+        print("  所有向量已存在，开始构建 BM25 缓存...", flush=True)
+        child_texts = [item["child"] for item in chunks]
+        tokenized_corpus = [list(jieba.cut(text)) for text in child_texts]
+        bm25_engine = BM25Okapi(tokenized_corpus)
+        kb = KnowledgeBase(
+            chunks_data=chunks,
+            child_texts=child_texts,
+            bm25_engine=bm25_engine,
+        )
+        save_knowledge_base(kb, MEDICAL_COLLECTION_NAME, CACHE_DIR)
+        print("  BM25 缓存保存完成", flush=True)
 
-        print(f"总耗时: {time.time() - start:.1f}s", flush=True)
+    print(f"总耗时: {time.time() - start:.1f}s", flush=True)
+
+
+def main():
+    try:
+        build_index()
     except Exception as exc:
         print(f"错误: {exc}", flush=True)
         traceback.print_exc()
