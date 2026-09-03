@@ -62,6 +62,131 @@ CUSTOM_CSS = """
         opacity: 1;
     }
     .model-tip-box b { color: #1a73e8; }
+
+    /* 未匹配来源时的降级标记 */
+    .src-ref.src-ref--miss {
+        font-size: .78em;
+        color: rgba(128,128,128,.9);
+        border: 1px dashed rgba(128,128,128,.45);
+        border-radius: 6px;
+        padding: 1px 6px;
+    }
+
+    /* 来源弹窗：checkbox + label 蓝色徽章 + 纯 CSS 全屏浮层（无 JS） */
+    .src-section {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 8px 0 12px;
+    }
+    .src-toggle {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        pointer-events: none;
+    }
+    .src-section .src-badge {
+        display: inline-flex;
+        align-items: center;
+        background: rgba(26, 115, 232, .22);
+        color: #1557b0;
+        border: 1px solid rgba(26, 115, 232, .55);
+        border-radius: 6px;
+        padding: 3px 11px;
+        font-size: .80em;
+        font-weight: 500;
+        line-height: 1.4;
+        cursor: pointer;
+        user-select: none;
+        transition: background .15s ease, border-color .15s ease;
+    }
+    .src-section .src-badge:hover {
+        background: rgba(26, 115, 232, .32);
+        border-color: rgba(26, 115, 232, .75);
+    }
+    .src-modal {
+        display: none;
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        box-sizing: border-box;
+    }
+    .src-toggle:checked + .src-badge + .src-modal { display: flex; }
+    .src-modal-backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0,0,0,.55);
+        backdrop-filter: blur(3px);
+        cursor: default;
+    }
+    .src-modal-box {
+        position: relative;
+        z-index: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        height: 100%;
+    }
+    .src-modal-panel {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        max-width: 680px;
+        max-height: 80vh;
+        border-radius: 12px;
+        overflow: hidden;
+        box-shadow: 0 24px 70px rgba(0,0,0,.45);
+        background: #1e1e1e;
+        color: #f0f0f0;
+        border: 1px solid rgba(255,255,255,.12);
+    }
+    .src-modal-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 16px;
+        border-bottom: 1px solid rgba(255,255,255,.12);
+        background: #2a2a2a;
+    }
+    .src-modal-title {
+        font-weight: 600;
+        font-size: .95em;
+        color: #ffffff;
+    }
+    .src-modal-close-x {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        background: rgba(100, 100, 100, .85);
+        color: #fff;
+        border-radius: 6px;
+        font-size: 1.4em;
+        font-weight: 700;
+        line-height: 1;
+        cursor: pointer;
+        user-select: none;
+        transition: background .15s ease;
+    }
+    .src-modal-close-x:hover { background: rgba(211, 47, 47, .92); }
+    .src-modal-body {
+        flex: 1;
+        overflow: auto;
+        padding: 14px 16px;
+        font-size: .84em;
+        line-height: 1.7;
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: #e8e8e8;
+        background: #1e1e1e;
+    }
 </style>
 """
 

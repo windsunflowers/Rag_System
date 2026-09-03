@@ -117,6 +117,24 @@ _DISCLAIMER_START = "以上内容基于医学知识库整理"
 _DISCLAIMER_END = "请咨询执业医师。"
 
 
+# 答案中的来源标注（与 UI 溯源渲染格式一致），评测前需剥离；
+# 支持 [来源: 疾病名·字段] 与 [来源: 疾病名] 两种格式。
+_SOURCE_TAG_RE = re.compile(
+    r"\[\s*来源\s*[:：]\s*[^·\[\]\n]+?\s*(?:·\s*[^\[\]\n]+?)?\s*\]"
+)
+
+
+def strip_source_tags(text: str) -> str:
+    """剥离回答中的 [来源: 疾病名·字段] 标注。
+
+    来源标注是给 UI 溯源用的展示信息，若计入评测会污染忠实度/相关性，
+    且使新指标与历史基线不可比。
+    """
+    if not text:
+        return text
+    return _SOURCE_TAG_RE.sub("", text)
+
+
 def strip_disclaimer(text: str) -> str:
     """从医疗回答中剥离固定免责声明（用于评测），UI 展示不调用本函数。"""
     if not text:
@@ -219,9 +237,10 @@ def process_single_evaluation(
         collection=collection,
         answer_model=rag_model,
     )
-    # 评测用剥离免责声明的干净回答，避免固定套话污染忠实度/相关性；
-    # UI 展示仍返回原始 rag_answer（含免责声明）。
-    eval_answer = strip_disclaimer(rag_answer)
+    # 评测用干净回答：剥离免责声明与 [来源: 疾病名·字段] 标注，
+    # 避免固定套话/标注文本污染忠实度与相关性，并保证与历史指标口径一致；
+    # UI 展示仍返回原始 rag_answer（含免责声明与来源标注）。
+    eval_answer = strip_disclaimer(strip_source_tags(rag_answer))
     evaluation_result = evaluate_answer(
         query,
         eval_answer,

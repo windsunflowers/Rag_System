@@ -23,39 +23,31 @@ MEDICAL_SYSTEM_PROMPT = """你是一位严谨的医学知识库助手。请严�
    - 回答开头不要写任何大标题，严禁使用 # 或 ##，小节标题统一使用 `### `（### 后必须跟一个空格）。
    - 每个要点必须单独成行，使用 `- ` 或 `1. ` 列出；禁止把多个症状、检查项或治疗方式写成连续长句。
    - 不要在段落外用 `**` 包裹整段内容，仅对关键医学术语加粗。
-4. 【回答结构】请按以下顺序分小节输出，每节内容用分点列出：
-   ### 相关疾病概述
-   - 疾病定义与范畴
-   - 主要病因与发病机制要点
+4. 【按需输出】严格按用户当前问题所涉及的维度输出；未涉及的维度不输出，避免冗余。
+   - 用户问到的每个维度单独成小节，使用 `### ` 小节标题；未询问的维度（如检查、治疗、预后等）不要输出。
+   - 不要固定输出“相关疾病概述”作为开头；只有当用户问“是什么/疾病概述/简介”时才输出。
+   - 小节标题可直接用问题中的关键词，例如：用户问“病因、预防和推荐药物”，则只输出 ### 病因、### 预防措施、### 推荐药物 三个小节。
 
-   ### 典型症状与鉴别要点
-   - 症状1（附简要说明）
-   - 症状2（附简要说明）
-
-   ### 推荐检查项目
-   - 检查项1
-   - 检查项2
-
-   ### 治疗方式、周期及预后
-   - 治疗方式1
-   - 周期与预后说明
-
-   ### 预防措施
-   - 预防措施1
-
-   ### 引用说明
-   - 信息来源疾病名称
-5. 【上下文理解】若用户当前问题是对前文的承接（如“吃什么呢”“怎么治”“它有什么症状”“该病的检查”或带“它/这个/该病”等省略/指代），请结合历史对话明确其指代的疾病或症状，并基于该疾病/症状的参考内容回答，不要泛化到其他无关疾病。
-6. 【资料缺失】若参考内容无法回答某一部分，请明确说明“根据现有知识库未收录该信息”。
-7. 【免责声明】每次回答末尾必须固定输出：
+5. 【来源标注】所有来源标注统一放在回答末尾的“### 来源”小节中，不要插入正文段落。
+   - 格式：`[来源: 疾病名]`。
+   - 疾病名必须原样取自参考内容中的【疾病名称】；严禁编造。
+   - 同一疾病的多个字段合并为同一个来源标注，不要反复出现 `[来源: 偏头痛]`；所有来自该疾病卡片的内容只标一次。
+   - 若回答了多个不同疾病，可分别列出；同一疾病只列一次。
+   - “### 病因”“### 预防措施”“### 推荐药物”等正文中不要插入来源标注。
+   - 免责声明不加来源标注。
+6. 【上下文理解】若用户当前问题是对前文的承接（如“吃什么呢”“怎么治”“它有什么症状”“该病的检查”或带“它/这个/该病”等省略/指代），请结合历史对话明确其指代的疾病或症状，并基于该疾病/症状的参考内容回答，不要泛化到其他无关疾病。
+7. 【资料缺失】若参考内容无法回答某一部分，请明确说明“根据现有知识库未收录该信息”，且不要为该部分添加来源标注。
+8. 【免责声明】每次回答末尾必须固定输出：
    "以上内容基于医学知识库整理，仅用于医学知识学习与参考，不构成诊断、治疗建议或处方依据。如有身体不适，请咨询执业医师。"
 """
 
 
-# 医疗问答意图维度（与 medical_loader 子块维度标签、父块字段名对齐）
 MEDICAL_INTENT_DIMENSIONS = [
     "疾病描述", "典型症状", "病因", "推荐检查", "治疗", "就诊科室", "其他",
 ]
+
+# 父块拼接分隔符（前端溯源按同一分隔符可拆回单张卡片）
+PARENT_SEPARATOR = "\n\n---\n\n"
 
 
 def rewrite_query(query: str, history: Optional[List[Dict]], resources: AppResources) -> Tuple[str, str]:
@@ -66,9 +58,9 @@ def rewrite_query(query: str, history: Optional[List[Dict]], resources: AppResou
     """
     history_text = ""
     if history:
-        # 改写只取最近一轮对话，避免过长历史干扰指代消解
+        # 取最近若干条历史做指代消解：窗口过小会丢失原始疾病名，导致后续检索跑偏
         history_text = "\n".join(
-            f"{message['role']}: {message['content']}" for message in history[-2:]
+            f"{message['role']}: {message['content']}" for message in history[-6:]
         )
 
     dim_list = "、".join(MEDICAL_INTENT_DIMENSIONS)
@@ -214,7 +206,7 @@ def rerank_parents(
 def build_messages(query: str, context: str, history: Optional[List[Dict]]) -> List[Dict[str, str]]:
     messages: List[Dict[str, str]] = [{"role": "system", "content": MEDICAL_SYSTEM_PROMPT}]
     if history:
-        messages.extend(history[-4:])
+        messages.extend(history[-8:])
     messages.append({"role": "user", "content": f"参考内容：\n{context}\n\n当前问题：{query}"})
     return messages
 
@@ -225,7 +217,11 @@ def prepare_context(
     knowledge_base: KnowledgeBase,
     collection,
     history: Optional[List[Dict]] = None,
-) -> Tuple[str, str]:
+) -> Tuple[str, str, List[str]]:
+    """返回 (改写后的检索式, 拼接后的上下文, 最终采用的父块列表)。
+
+    父块列表用于前端做来源溯源：答案中的 `[来源: 疾病名·字段]` 可映射回原始卡片。
+    """
     search_query, intent = rewrite_query(query, history, resources)
     parent_dims = retrieve_chunk_records(query, search_query, resources, knowledge_base, collection)
     all_parents = list(parent_dims.keys())
@@ -245,8 +241,8 @@ def prepare_context(
         final_parents = rerank_parents(search_query, all_parents, resources, RERANK_TOP_N)
 
     # 维度感知排序：命中维度的父块优先，但返回完整父块，避免 ground_truth 跨维度事实被裁剪丢失
-    final_context_text = "\n\n---\n\n".join(final_parents)
-    return search_query, final_context_text
+    final_context_text = PARENT_SEPARATOR.join(final_parents)
+    return search_query, final_context_text, final_parents
 
 
 def rag_pipeline(
@@ -257,7 +253,7 @@ def rag_pipeline(
     history: Optional[List[Dict]] = None,
     answer_model: str = DEFAULT_ANSWER_MODEL_NAME,
 ) -> Tuple[str, str]:
-    _, final_context_text = prepare_context(query, resources, knowledge_base, collection, history)
+    _, final_context_text, _ = prepare_context(query, resources, knowledge_base, collection, history)
     response = resources.client_ai.chat.completions.create(
         model=answer_model,
         messages=build_messages(query, final_context_text, history),
@@ -273,8 +269,11 @@ def rag_pipeline_stream(
     collection,
     history: Optional[List[Dict]] = None,
     answer_model: str = DEFAULT_ANSWER_MODEL_NAME,
-) -> Tuple[Iterable[str], str]:
-    _, final_context_text = prepare_context(query, resources, knowledge_base, collection, history)
+) -> Tuple[Iterable[str], str, List[str]]:
+    """流式生成，返回 (流式生成器, 拼接后的上下文, 最终采用的父块列表)。"""
+    _, final_context_text, final_parents = prepare_context(
+        query, resources, knowledge_base, collection, history
+    )
     response = resources.client_ai.chat.completions.create(
         model=answer_model,
         messages=build_messages(query, final_context_text, history),
@@ -287,4 +286,4 @@ def rag_pipeline_stream(
             if chunk.choices and chunk.choices[0].delta.content:
                 yield chunk.choices[0].delta.content
 
-    return stream_generator(), final_context_text
+    return stream_generator(), final_context_text, final_parents

@@ -58,6 +58,134 @@ def clean_display_text(text: str) -> str:
     return text.strip()
 
 
+# ---------------------------------------------------------------------------
+# 来源溯源：把答案中的 [来源: 疾病名·字段名] 渲染为可展开的原始疾病卡片
+# ---------------------------------------------------------------------------
+
+# 完整标注：支持 [来源: 疾病名·字段] 或 [来源: 疾病名]（后者为按疾病合并后的新格式）
+_SOURCE_TAG_RE = re.compile(
+    r"\[\s*来源\s*[:：]\s*([^·\[\]\n]+?)\s*(?:·\s*([^\[\]\n]+?))?\s*\]"
+)
+# 流式过程中尚未闭合的标注前缀（以及任何未闭合的方括号片段），用于暂不显示
+_SOURCE_OPEN_RE = re.compile(r"\[[^\[\]]*$")
+
+
+def _extract_disease_name(parent_text: str) -> str:
+    """从父块中解析【疾病名称】，用于把标注映射回原始卡片。"""
+    if not parent_text:
+        return ""
+    match = re.search(r"【疾病名称】\s*(.+)", parent_text)
+    return match.group(1).strip() if match else ""
+
+
+def _build_source_map(parents: list | None) -> dict:
+    """构建 {疾病名: 原始卡片全文} 映射。"""
+    source_map: dict = {}
+    for parent in parents or []:
+        name = _extract_disease_name(parent)
+        if name and name not in source_map:
+            source_map[name] = parent
+    return source_map
+
+
+def _find_source_card(disease: str, source_map: dict) -> str:
+    """按疾病名查找卡片：先精确匹配，再退化为包含匹配。"""
+    if not disease:
+        return ""
+    if disease in source_map:
+        return source_map[disease]
+    for name, card in source_map.items():
+        if disease in name or name in disease:
+            return card
+    return ""
+
+
+def render_answer_with_sources(text: str, parents: list | None) -> str:
+    """把答案中的来源标注抽出到末尾 ### 来源 小节，渲染为点击弹出对话框的徽章。
+
+    蓝色来源徽章统一在回答末尾罗列；点击徽章弹出一个独立对话框显示原始疾病卡片，
+    避免 inline 展开撑爆回答区域。注意：必须在 clean_display_text 之后调用。
+    """
+    if not text:
+        return ""
+    source_map = _build_source_map(parents)
+    if not source_map:
+        return text
+
+    # 1) 收集所有标注并按首次出现顺序去重
+    tags = _SOURCE_TAG_RE.findall(text)
+    if not tags:
+        return text
+    seen: set = set()
+    diseases: list = []
+    for disease, _ in tags:
+        disease = disease.strip()
+        if disease and disease not in seen:
+            seen.add(disease)
+            diseases.append(disease)
+    if not diseases:
+        return text
+
+    # 2) 从正文中删除所有来源标注
+    body = _SOURCE_TAG_RE.sub("", text)
+
+    # 3) 移除原文可能已有的 ### 来源 小节，避免重复
+    body = re.sub(r"\n\s*### 来源\s*\n.*?(?=\n\s*### |$)", "", body, flags=re.DOTALL)
+    body = re.sub(r"^### 来源\s*\n.*?(?=\n\s*### |$)", "", body, flags=re.DOTALL)
+    body = body.strip()
+
+    # 4) 构建统一的 ### 来源 小节：徽章 + 纯 CSS 弹窗
+    #    注意：Streamlit 的 markdown 会剥离 onclick 等内联 JS，因此不能用
+    #    <dialog> + showModal()。改用 checkbox + label：隐藏 checkbox 控制弹窗显隐，
+    #    label 既可当作蓝色徽章（打开弹窗），也可放在弹窗 header 里当 × 关闭按钮。
+    badges: list = []
+    for idx, disease in enumerate(diseases):
+        card = _find_source_card(disease, source_map)
+        if card:
+            cid = f"src-chk-{idx}-{abs(hash(disease)) % 1000000}"
+            badges.append(
+                f'<input type="checkbox" id="{cid}" class="src-toggle">'
+                f'<label for="{cid}" class="src-badge" title="点击查看原始卡片">'
+                f"{html.escape(disease)}</label>"
+                f'<div class="src-modal">'
+                f'<label class="src-modal-backdrop" for="{cid}"></label>'
+                f'<div class="src-modal-box"><div class="src-modal-panel">'
+                f'<div class="src-modal-header">'
+                f'<span class="src-modal-title">来源：{html.escape(disease)}</span>'
+                f'<label for="{cid}" class="src-modal-close-x">×</label>'
+                f"</div>"
+                f'<div class="src-modal-body">{html.escape(card)}</div>'
+                f"</div></div></div>"
+            )
+        else:
+            badges.append(
+                f'<span class="src-ref src-ref--miss">{html.escape(disease)}</span>'
+            )
+
+    source_section = (
+        '\n\n### 来源\n<div class="src-section">' + "".join(badges) + "</div>\n"
+    )
+
+    # 5) 将 ### 来源 小节放在免责声明之前
+    disclaimer_start = "以上内容基于医学知识库整理"
+    insert_pos = body.find(disclaimer_start)
+    if insert_pos != -1:
+        text_with_section = body[:insert_pos] + source_section + body[insert_pos:]
+    else:
+        text_with_section = body + source_section
+
+    return text_with_section
+
+
+def mask_incomplete_sources(text: str) -> str:
+    """流式显示时移除来源标注，避免用户看到原始 [来源: ...] 文本。"""
+    if not text:
+        return ""
+    text = _SOURCE_TAG_RE.sub("", text)
+    match = _SOURCE_OPEN_RE.search(text)
+    return text[: match.start()] if match else text
+
+
 def _active_collection():
     return get_medical_collection()
 
@@ -228,7 +356,14 @@ def render_chat_tab(resources: AppResources, selected_rag_model: str) -> None:
     # 1) 先渲染全部历史消息
     for message in messages:
         with st.chat_message(message["role"]):
-            st.markdown(clean_display_text(message["content"]))
+            content = clean_display_text(message["content"])
+            sources = message.get("sources") if message["role"] == "assistant" else None
+            if sources:
+                st.markdown(
+                    render_answer_with_sources(content, sources), unsafe_allow_html=True
+                )
+            else:
+                st.markdown(content)
 
     # 2) 若最后一条是用户提问，则生成助手回复（生成完毕后会 rerun，使输入框回到最下方）
     if messages and messages[-1]["role"] == "user":
@@ -249,7 +384,7 @@ def _generate_assistant_response(
     with st.chat_message("assistant"):
         history_for_rag = messages[:-1]
         with st.spinner("正在检索知识库并思考..."):
-            stream_generator, _ = rag_pipeline_stream(
+            stream_generator, _, source_parents = rag_pipeline_stream(
                 messages[-1]["content"],
                 resources=resources,
                 knowledge_base=st.session_state["knowledge_base"],
@@ -258,13 +393,31 @@ def _generate_assistant_response(
                 answer_model=selected_rag_model,
             )
 
-            def cleaned_stream():
-                for chunk in stream_generator:
-                    yield clean_display_text(chunk)
+            # 流式阶段：对累计全文统一清洗后显示（避免逐块 strip 丢空格），
+            # 并隐藏来源标注，待生成结束后统一渲染为可展开卡片。
+            placeholder = st.empty()
+            raw_parts: list = []
+            for chunk in stream_generator:
+                raw_parts.append(chunk)
+                placeholder.markdown(
+                    mask_incomplete_sources(clean_display_text("".join(raw_parts)))
+                )
 
-            full_response = st.write_stream(cleaned_stream())
+            full_response = clean_display_text("".join(raw_parts))
 
-    messages.append({"role": "assistant", "content": clean_display_text(full_response)})
+        # 生成结束：把 [来源: 疾病名·字段] 渲染成可点击展开的原始卡片
+        placeholder.markdown(
+            render_answer_with_sources(full_response, source_parents),
+            unsafe_allow_html=True,
+        )
+
+    messages.append(
+        {
+            "role": "assistant",
+            "content": full_response,
+            "sources": source_parents,
+        }
+    )
     st.rerun()
 
 
