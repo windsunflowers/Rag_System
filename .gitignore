@@ -18,6 +18,7 @@ cache/
 *.doc
 !image1.png
 !image2.png
+!image3.png
 
 # 4. 本地生成与运行产物
 .workbuddy/
