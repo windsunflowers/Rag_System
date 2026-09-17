@@ -8,6 +8,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from rag_system.config import (
     DEFAULT_ANSWER_MODEL_NAME,
     QUERY_REWRITE_MODEL_NAME,
+    RERANK_SCORE_THRESHOLD,
     RERANK_TOP_N,
     RETRIEVAL_TOP_K,
 )
@@ -193,14 +194,22 @@ def rerank_parents(
     parents: List[str],
     resources: AppResources,
     top_n: int = RERANK_TOP_N,
+    score_threshold: float = RERANK_SCORE_THRESHOLD,
 ) -> List[str]:
-    """CrossEncoder 重排，返回打分最高的 top_n 个父块。"""
+    """CrossEncoder 重排，返回打分最高的 top_n 个父块。
+
+    低于 score_threshold 的父块视为检索噪声直接丢弃（不再硬凑 top_n），
+    但至少保留 top1，避免库外问题上下文为空。
+    """
     if not parents:
         return []
     pairs = [[search_query, parent] for parent in parents]
     scores = resources.rerank_model.predict(pairs)
     ranked = sorted(zip(parents, scores), key=lambda item: item[1], reverse=True)
-    return [parent for parent, _ in ranked[:top_n]]
+    kept = [parent for parent, score in ranked if score >= score_threshold][:top_n]
+    if not kept:
+        kept = [ranked[0][0]]
+    return kept
 
 
 def build_messages(query: str, context: str, history: Optional[List[Dict]]) -> List[Dict[str, str]]:
@@ -269,21 +278,62 @@ def rag_pipeline_stream(
     collection,
     history: Optional[List[Dict]] = None,
     answer_model: str = DEFAULT_ANSWER_MODEL_NAME,
-) -> Tuple[Iterable[str], str, List[str]]:
-    """流式生成，返回 (流式生成器, 拼接后的上下文, 最终采用的父块列表)。"""
+) -> Tuple[Iterable[Tuple[str, str]], str, List[str]]:
+    """流式生成，返回 (事件流, 拼接后的上下文, 最终采用的父块列表)。
+
+    事件流元素为 (kind, text)，kind ∈ {"reasoning", "content"}：
+    - "reasoning"：思维链，仅用于前端展示——不进入答案上下文、不进入对话历史；
+    - "content"：正式回答内容。
+
+    答案生成与原项目完全一致（同一 prepare_context、同一 build_messages、
+    temperature=0.3 的单次调用），思维链来自一次**相互独立**的额外调用：
+    以 enable_thinking=True 请求同一份 messages，只取 reasoning_content，
+    模型一旦开始产出正文立即中断并关闭连接（其正文被丢弃）。两次调用互不可见，
+    因此思维链不可能条件化答案；思维链调用失败时静默降级为只出答案。
+    """
     _, final_context_text, final_parents = prepare_context(
         query, resources, knowledge_base, collection, history
     )
-    response = resources.client_ai.chat.completions.create(
-        model=answer_model,
-        messages=build_messages(query, final_context_text, history),
-        temperature=0.3,
-        stream=True,
-    )
+    messages = build_messages(query, final_context_text, history)
 
     def stream_generator():
-        for chunk in response:
+        # 阶段 1：思维链（独立调用，只展示、不进答案上下文）
+        try:
+            think_resp = resources.client_ai.chat.completions.create(
+                model=answer_model,
+                messages=messages,
+                stream=True,
+                extra_body={"enable_thinking": True},
+            )
+            try:
+                for chunk in think_resp:
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if reasoning:
+                        yield "reasoning", reasoning
+                    elif getattr(delta, "content", None):
+                        # 思考模式开始产出正文 → 丢弃并立即中断（省时间/token）
+                        break
+            finally:
+                try:
+                    think_resp.close()
+                except Exception:
+                    pass
+        except Exception:
+            # 思考模式不可用时静默降级：不影响下方答案生成
+            pass
+
+        # 阶段 2：正式答案（与原项目完全相同的调用）
+        ans_resp = resources.client_ai.chat.completions.create(
+            model=answer_model,
+            messages=messages,
+            temperature=0.3,
+            stream=True,
+        )
+        for chunk in ans_resp:
             if chunk.choices and chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+                yield "content", chunk.choices[0].delta.content
 
     return stream_generator(), final_context_text, final_parents

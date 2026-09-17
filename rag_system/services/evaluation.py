@@ -75,7 +75,7 @@ def generate_evaluation_dataset(
 
 【硬性要求】
 1. 一一对应：第 i 段素材【素材：X - Y】用于生成第 i 个问题，问题须聚焦该素材标注的「维度」（如标注「典型症状」就问症状，「推荐检查」就问检查项目）。
-2. 答案不可过度精简：标准答案须完整覆盖该问题的关键支撑要点，包含必要的医学细节、数值范围与限定条件，避免一句话带过；但必须严格基于素材原文，不得编造或引入素材之外的信息。
+2. 答案不可过度精简：标准答案须完整覆盖该问题的关键支撑要点，包含必要的医学细节、数值范围与限定条件，避免一句话带过；若素材在该维度上是列表/多条目形式（如多个症状、多个检查项目），标准答案必须逐项完整纳入，不得概括、合并或只取前几条；但必须严格基于素材原文，不得编造或引入素材之外的信息。
 3. 疾病与维度不重复：{num_cases} 个问题须分别来自不同疾病，并尽量覆盖不同维度（如症状、检查、治疗、预防、病因、并发症、科室、饮食等）。
 4. 避免与以下已出问题雷同（疾病、维度、句式都不要重复）：
 {avoid_text}
@@ -162,13 +162,14 @@ def evaluate_answer(
     judge_model: str = DEFAULT_JUDGE_MODEL_NAME,
 ) -> Dict:
     prompt = f"""
-你是专业的 RAG 系统评测专家。请依据 RAGAS 风格，对 Answer 进行四维打分。
+你是专业的 RAG 系统评测专家。请依据 RAGAS 风格，对一次问答进行四维打分。
 
 【硬性要求】
 1. 只输出 JSON，不要输出任何额外文字。
 2. 所有 score 必须是 0-100 的整数。
 3. reason 必须简短，控制在 1 句话。
-4. 不要把不同维度混在一起评分。
+4. 不要把不同维度混在一起评分：每个维度只评价定义中指定的对象。
+5. 必须先按【评分步骤】完成逐项判定，再据此换算分数，不得凭整体印象打分。
 
 【输入】
 - Query: {query}
@@ -177,17 +178,28 @@ def evaluate_answer(
 - Answer: {generated_answer}
 
 【评分步骤】
-第一步：先将 Ground Truth 拆成若干关键事实点。
-第二步：判断 Context 覆盖了多少事实点，用于 context_recall。
-第三步：判断 Answer 是否被 Context 支持，用于 faithfulness。
-第四步：判断 Answer 是否直接回应 Query，用于 answer_relevancy。
-第五步：判断 Context 是否以有用信息为主，用于 context_precision。
+第一步：将 Ground Truth 拆成若干原子事实点（每个症状/检查/数值等算一个），列出清单。
+第二步：context_recall——逐点判定每个事实点能否在 Context 中找到依据，
+        score = 被覆盖事实点数 ÷ 总事实点数 × 100。
+第三步：context_precision——Context 由若干张疾病卡片组成（以【疾病名称】开头分段）。
+        逐张判定该卡片与 Query 的相关性：卡片主题疾病与 Query 所问疾病相同或为
+        其直接临床相关问题（同一疾病的不同维度信息也算相关），记为相关；
+        与 Query 无关的其他疾病卡片记为无关。
+        score = 相关卡片数 ÷ 卡片总数 × 100；若相关卡片全部排在 Context 前部，
+        可在此基础上适当上浮（不超过 10 分）。
+        注意：本项只评价 Context 的构成，Answer 的内容、详略、对错一律不影响本项。
+第四步：faithfulness——将 Answer 的关键医学论断逐条对照 Context，
+        score = 有 Context 支撑的论断比例 × 100。
+第五步：answer_relevancy——只评价 Answer 与 Query 的对应程度：
+        是否直接回应了所问维度、要点是否围绕问题。Answer 包含 Ground Truth 之外
+        但有 Context 支撑的合理医学内容，属于合理补充，不扣分；只有答非所问、
+        偏离维度或堆砌与问题无关的内容才扣分。
 
-【四个维度定义】
-1. faithfulness：Answer 是否严格基于 Context。
-2. answer_relevancy：Answer 是否直接、明确、完整回应 Query。
-3. context_recall：Context 是否覆盖 Ground Truth 的关键事实点。
-4. context_precision：Context 中有用信息是否占主导。
+【四个维度一句话定义】
+1. faithfulness：Answer 的论断有多少能被 Context 支撑。
+2. answer_relevancy：Answer 是否直接、切题地回应了 Query。
+3. context_recall：Context 覆盖了 Ground Truth 多少事实点。
+4. context_precision：Context 中与 Query 相关的疾病卡片占多大比例（含排序考量）。
 
 【输出格式】
 {{

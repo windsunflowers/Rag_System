@@ -186,6 +186,28 @@ def mask_incomplete_sources(text: str) -> str:
     return text[: match.start()] if match else text
 
 
+def render_thinking_panel(reasoning: str, *, streaming: bool = False) -> str:
+    """把模型思维链渲染成可折叠的「思考过程」面板（details/summary 纯 CSS，无需 JS）。
+
+    streaming=True 时默认展开并提示「正在思考」，内容边生成边刷新；
+    生成结束后收起为一行标题（点击可再次展开）。
+    """
+    if not reasoning or not reasoning.strip():
+        return ""
+    chars = len(reasoning)
+    if streaming:
+        label = f"正在思考…（{chars:,} 字）"
+    else:
+        label = f"模型思考过程 · {chars:,} 字"
+    open_attr = " open" if streaming else ""
+    return (
+        f'<details class="think-panel"{open_attr}>'
+        f"<summary>{label}</summary>"
+        f'<div class="think-panel-body">{html.escape(reasoning)}</div>'
+        f"</details>"
+    )
+
+
 def _active_collection():
     return get_medical_collection()
 
@@ -358,6 +380,11 @@ def render_chat_tab(resources: AppResources, selected_rag_model: str) -> None:
         with st.chat_message(message["role"]):
             content = clean_display_text(message["content"])
             sources = message.get("sources") if message["role"] == "assistant" else None
+            if message["role"] == "assistant":
+                # 思维链面板置于答案正文之前，与生成时的位置保持一致
+                thinking_html = render_thinking_panel(message.get("reasoning", ""))
+                if thinking_html:
+                    st.markdown(thinking_html, unsafe_allow_html=True)
             if sources:
                 st.markdown(
                     render_answer_with_sources(content, sources), unsafe_allow_html=True
@@ -393,17 +420,37 @@ def _generate_assistant_response(
                 answer_model=selected_rag_model,
             )
 
+            # 思考面板与回答正文各占一个占位符：
+            # 思考阶段实时刷新面板内容，进入回答阶段后正文在下方流式追加。
             # 流式阶段：对累计全文统一清洗后显示（避免逐块 strip 丢空格），
             # 并隐藏来源标注，待生成结束后统一渲染为可展开卡片。
+            thinking_placeholder = st.empty()
             placeholder = st.empty()
+            reasoning_parts: list = []
             raw_parts: list = []
-            for chunk in stream_generator:
-                raw_parts.append(chunk)
-                placeholder.markdown(
-                    mask_incomplete_sources(clean_display_text("".join(raw_parts)))
-                )
+            for kind, text in stream_generator:
+                if kind == "reasoning":
+                    reasoning_parts.append(text)
+                    thinking_placeholder.markdown(
+                        render_thinking_panel("".join(reasoning_parts), streaming=True),
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    raw_parts.append(text)
+                    placeholder.markdown(
+                        mask_incomplete_sources(clean_display_text("".join(raw_parts)))
+                    )
 
             full_response = clean_display_text("".join(raw_parts))
+            reasoning_text = "".join(reasoning_parts).strip()
+
+        # 生成结束：思考面板收起为一行标题（点击可再次展开）
+        if reasoning_text:
+            thinking_placeholder.markdown(
+                render_thinking_panel(reasoning_text), unsafe_allow_html=True
+            )
+        else:
+            thinking_placeholder.empty()
 
         # 生成结束：把 [来源: 疾病名·字段] 渲染成可点击展开的原始卡片
         placeholder.markdown(
@@ -416,6 +463,7 @@ def _generate_assistant_response(
             "role": "assistant",
             "content": full_response,
             "sources": source_parents,
+            "reasoning": reasoning_text,
         }
     )
     st.rerun()

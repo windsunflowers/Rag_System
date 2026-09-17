@@ -187,6 +187,51 @@ CUSTOM_CSS = """
         color: #e8e8e8;
         background: #1e1e1e;
     }
+    /* 思维链折叠面板：details/summary 纯 CSS 实现（Streamlit 会剥离内联 JS） */
+    .think-panel {
+        margin: 2px 0 10px;
+        border: 1px solid rgba(128,128,128,.28);
+        border-radius: 8px;
+        background: rgba(128,128,128,.07);
+        overflow: hidden;
+    }
+    .think-panel > summary {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 12px;
+        font-size: .84em;
+        font-weight: 500;
+        color: rgba(122,122,122,.95);
+        cursor: pointer;
+        user-select: none;
+        list-style: none;
+    }
+    .think-panel > summary::-webkit-details-marker { display: none; }
+    .think-panel > summary::before {
+        content: "✦";
+        font-size: .92em;
+        opacity: .75;
+    }
+    .think-panel > summary::after {
+        content: "▾";
+        margin-left: auto;
+        font-size: .9em;
+        opacity: .6;
+        transition: transform .15s ease;
+    }
+    .think-panel[open] > summary::after { transform: rotate(180deg); }
+    .think-panel-body {
+        padding: 8px 14px 12px;
+        font-size: .84em;
+        line-height: 1.75;
+        color: rgba(130,130,130,.98);
+        white-space: pre-wrap;
+        word-break: break-word;
+        border-top: 1px solid rgba(128,128,128,.18);
+        max-height: 340px;
+        overflow: auto;
+    }
 </style>
 """
 
@@ -196,7 +241,7 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compati
 # Model roles on DashScope (Qwen)
 QUERY_REWRITE_MODEL_NAME = "qwen-turbo"
 DEFAULT_ANSWER_MODEL_NAME = "qwen-plus"
-DEFAULT_GENERATOR_MODEL_NAME = "qwen-plus"
+DEFAULT_GENERATOR_MODEL_NAME = "qwen-long"
 DEFAULT_JUDGE_MODEL_NAME = "qwen-max"
 
 # 可调用模型目录（价格单位：元 / 百万 tokens，取自阿里云百炼官方计费页，
@@ -262,7 +307,7 @@ AVAILABLE_MODELS = [m["id"] for m in MODEL_CATALOG]
 MODEL_INFO = {m["id"]: m for m in MODEL_CATALOG}
 
 DEFAULT_ANSWER_MODEL_INDEX = 0    # qwen-plus
-DEFAULT_GENERATOR_MODEL_INDEX = 0 # qwen-plus
+DEFAULT_GENERATOR_MODEL_INDEX = 3 # qwen-long
 DEFAULT_JUDGE_MODEL_INDEX = 1     # qwen-max
 
 SUPPORTED_FILE_TYPES = ["pdf", "docx", "jpg", "jpeg", "png"]
@@ -277,6 +322,10 @@ VISION_MODEL_NAME = "qwen-vl-plus"
 # Medical RAG retrieval parameters
 RETRIEVAL_TOP_K = 8
 RERANK_TOP_N = 8
+# 重排相关度下限：bge-reranker-large 输出为 0~1 概率分。
+# 依据 10 个代表性查询（79 张 top8 卡片）的分数分布实测：无关卡片集中在 ≤0.21，
+# 0.20 阈值零误伤相关卡；0.25 起开始误伤（如「小儿慢性胃炎」0.226 被砍）。
+RERANK_SCORE_THRESHOLD = 0.2
 MAX_PARENT_TEXT_LENGTH = 20000  # 父块全字段保留，但设置一个安全上限防止极端异常
 CHILD_SLIDE_WINDOW = 600        # 长字段内部滑窗切子块（仅影响检索粒度）
 
