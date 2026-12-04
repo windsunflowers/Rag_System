@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import concurrent.futures
 import html
 import re
 import sys
-import time
 from pathlib import Path
 
 import streamlit as st
@@ -27,7 +25,7 @@ from rag_system.config import (
 )
 from rag_system.core.resources import configure_page, get_medical_collection, initialize_session_state, load_resources
 from rag_system.core.state import AppResources
-from rag_system.services.evaluation import generate_evaluation_dataset, process_single_evaluation
+from rag_system.ui.evaluation_panel import render_evaluation_tab
 from rag_system.services.indexing import clear_index, load_knowledge_base, save_knowledge_base
 from rag_system.services.medical_loader import load_medical_chunks
 from rag_system.services.rag_pipeline import rag_pipeline_stream
@@ -410,7 +408,7 @@ def _generate_assistant_response(
     """为最后一条用户消息生成流式回复，并追加到会话历史中。"""
     with st.chat_message("assistant"):
         history_for_rag = messages[:-1]
-        with st.spinner("正在检索知识库并思考..."):
+        with st.spinner("正在处理你的问题..."):
             stream_generator, _, source_parents = rag_pipeline_stream(
                 messages[-1]["content"],
                 resources=resources,
@@ -418,6 +416,7 @@ def _generate_assistant_response(
                 collection=_active_collection(),
                 history=history_for_rag,
                 answer_model=selected_rag_model,
+                clarify=True,
             )
 
             # 思考面板与回答正文各占一个占位符：
@@ -455,7 +454,7 @@ def _generate_assistant_response(
         # 生成结束：把 [来源: 疾病名·字段] 渲染成可点击展开的原始卡片
         placeholder.markdown(
             render_answer_with_sources(full_response, source_parents),
-            unsafe_allow_html=True,
+            unsafe_allow_html=bool(source_parents),
         )
 
     messages.append(
@@ -467,151 +466,6 @@ def _generate_assistant_response(
         }
     )
     st.rerun()
-
-
-def render_evaluation_tab(
-    resources: AppResources,
-    selected_rag_model: str,
-    selected_gen_model: str,
-    selected_judge_model: str,
-) -> None:
-    st.subheader("RAG 系统多维度自动化测评 (RAGAs 标准)")
-
-    # 评测集与去重记忆在会话内累积，便于多次生成凑足 100 条且不重复
-    st.session_state.setdefault("test_cases", [])
-    st.session_state.setdefault("generated_queries", [])
-
-    col_input, col_action = st.columns([1, 1])
-    with col_input:
-        num_cases = st.number_input("设定评测样本数量", min_value=1, max_value=50, value=5)
-    with col_action:
-        st.write("")
-        st.write("")
-        generate_btn = st.button("生成评测数据集", use_container_width=True)
-
-    if generate_btn:
-        with st.spinner(f"正在调用 {selected_gen_model} 构建标准参考题库..."):
-            new_cases = generate_evaluation_dataset(
-                st.session_state["chunks"],
-                resources=resources,
-                num_cases=num_cases,
-                gen_model=selected_gen_model,
-                avoid=st.session_state.get("generated_queries", []),
-            )
-            if new_cases:
-                st.session_state["test_cases"].extend(new_cases)
-                st.session_state["generated_queries"].extend(c["query"] for c in new_cases)
-                st.success(
-                    f"新增 {len(new_cases)} 条，当前共 {len(st.session_state['test_cases'])} 条。"
-                )
-            else:
-                st.warning("本次未生成有效题目，请重试。")
-
-    test_cases = st.session_state.get("test_cases", [])
-    if not test_cases:
-        st.info("尚未生成测试集，请在上方设定数量后点击「生成评测数据集」。")
-        return
-
-    st.markdown(f"#### 当前评测数据集（共 {len(test_cases)} 条）")
-    _, col_clear = st.columns([3, 1])
-    with col_clear:
-        if st.button("清空测试集", use_container_width=True):
-            st.session_state["test_cases"] = []
-            st.session_state["generated_queries"] = []
-            st.rerun()
-    st.dataframe(test_cases, use_container_width=True)
-
-    if not st.button("执行 RAGAS 标准评测", type="primary", use_container_width=True):
-        return
-
-    st.markdown("---")
-    scores_total = {"fa": 0, "ar": 0, "cr": 0, "cp": 0}
-    total_cases = len(test_cases)
-
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-    status_text.text(f"正在启动多线程并发测评 (共 {total_cases} 题)...")
-
-    results_list = [None] * total_cases
-    completed_count = 0
-    knowledge_base = st.session_state["knowledge_base"]
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_index = {
-            executor.submit(
-                process_single_evaluation,
-                case,
-                selected_rag_model,
-                selected_judge_model,
-                resources,
-                knowledge_base,
-                _active_collection(),
-            ): index
-            for index, case in enumerate(test_cases)
-        }
-
-        for future in concurrent.futures.as_completed(future_to_index):
-            index = future_to_index[future]
-            try:
-                results_list[index] = future.result()
-            except Exception as exc:
-                st.error(f"测试集 {index + 1} 测评发生异常: {exc}")
-                results_list[index] = {
-                    "query": test_cases[index].get("query"),
-                    "ground_truth": test_cases[index].get("ground_truth"),
-                    "rag_ans": "请求失败或超时",
-                    "eval_result": {},
-                }
-
-            completed_count += 1
-            progress_bar.progress(completed_count / total_cases)
-            status_text.text(f"测评进度: {completed_count} / {total_cases} 完成")
-
-    status_text.text("测评数据计算完毕，正在生成报告...")
-    time.sleep(0.5)
-    status_text.empty()
-
-    for index, result in enumerate(results_list):
-        if not result:
-            continue
-
-        eval_result = result["eval_result"]
-        default_eval = {"score": 0, "reason": "解析失败或未返回"}
-        faithfulness = eval_result.get("faithfulness", default_eval)
-        answer_relevancy = eval_result.get("answer_relevancy", default_eval)
-        context_recall = eval_result.get("context_recall", default_eval)
-        context_precision = eval_result.get("context_precision", default_eval)
-
-        scores_total["fa"] += faithfulness.get("score", 0)
-        scores_total["ar"] += answer_relevancy.get("score", 0)
-        scores_total["cr"] += context_recall.get("score", 0)
-        scores_total["cp"] += context_precision.get("score", 0)
-
-        with st.expander(f"测试集 {index + 1}: {clean_display_text(result['query'])}", expanded=False):
-            st.markdown(f"**【基准答案】** {clean_display_text(result['ground_truth'])}")
-            st.markdown(f"**【模型输出】** ({selected_rag_model}) {clean_display_text(result['rag_ans'])}")
-            st.markdown("---")
-
-            sc1, sc2, sc3, sc4 = st.columns(4)
-            sc1.metric("忠实性", f"{faithfulness.get('score', 0)}%")
-            sc2.metric("回答相关性", f"{answer_relevancy.get('score', 0)}%")
-            sc3.metric("上下文召回率", f"{context_recall.get('score', 0)}%")
-            sc4.metric("上下文精确率", f"{context_precision.get('score', 0)}%")
-
-            st.markdown(
-                f"> 裁判评语 ({selected_judge_model}): \n"
-                f"> - 忠实性: {clean_display_text(faithfulness.get('reason'))}\n"
-                f"> - 回答相关性: {clean_display_text(answer_relevancy.get('reason'))}\n"
-                f"> - 上下文召回率: {clean_display_text(context_recall.get('reason'))}\n"
-                f"> - 上下文精确率: {clean_display_text(context_precision.get('reason'))}"
-            )
-
-    st.markdown("### RAGAS 核心指标大盘")
-    col_m1, col_m2, col_m3, col_m4 = st.columns(4)
-    col_m1.metric("忠实性\n(Faithfulness)", f"{scores_total['fa'] / total_cases:.1f}%")
-    col_m2.metric("回答相关性\n(Answer Relevancy)", f"{scores_total['ar'] / total_cases:.1f}%")
-    col_m3.metric("上下文召回率\n(Context Recall)", f"{scores_total['cr'] / total_cases:.1f}%")
-    col_m4.metric("上下文精确率\n(Context Precision)", f"{scores_total['cp'] / total_cases:.1f}%")
 
 
 def main() -> None:
