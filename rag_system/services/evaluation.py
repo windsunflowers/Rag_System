@@ -3,11 +3,13 @@
 import json
 import random
 import re
+import time
 from typing import Dict, List, Optional
 
 from rag_system.config import DEFAULT_GENERATOR_MODEL_NAME, DEFAULT_JUDGE_MODEL_NAME
 from rag_system.core.state import AppResources, KnowledgeBase
 from rag_system.services.rag_pipeline import rag_pipeline
+from rag_system.services.fixed_benchmark import LLM_METRICS, evaluate_fixed_answer
 
 
 def _parse_child_tag(child: str):
@@ -220,15 +222,17 @@ def evaluate_answer(
         match = re.search(r"\{.*\}", content, re.DOTALL)
         if match:
             content = match.group(0)
-        return json.loads(content)
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            raise ValueError("裁判输出必须为对象")
+        for key in LLM_METRICS:
+            item = parsed.get(key)
+            if not isinstance(item, dict) or type(item.get("score")) is not int or not 0 <= item["score"] <= 100 or not isinstance(item.get("reason"), str):
+                raise ValueError(f"裁判指标 {key} 缺失、分数越界或格式错误")
+        return {key: parsed[key] for key in LLM_METRICS}
     except Exception as exc:
-        error_payload = {"score": 0, "reason": f"模型未按规范输出或解析异常: {exc}"}
-        return {
-            "faithfulness": error_payload,
-            "answer_relevancy": error_payload,
-            "context_recall": error_payload,
-            "context_precision": error_payload,
-        }
+        error = f"裁判请求或解析失败: {exc}"
+        return {**{key: {"score": None, "reason": error} for key in LLM_METRICS}, "_error": error}
 
 
 def process_single_evaluation(
@@ -238,7 +242,11 @@ def process_single_evaluation(
     resources: AppResources,
     knowledge_base: KnowledgeBase,
     collection,
+    scoring_mode: str = "llm",
 ) -> Dict:
+    if scoring_mode not in {"llm", "fixed"}:
+        raise ValueError("未知评测方式")
+    started = time.perf_counter()
     query = case.get("query")
     ground_truth = case.get("ground_truth")
 
@@ -253,18 +261,29 @@ def process_single_evaluation(
     # 避免固定套话/标注文本污染忠实度与相关性，并保证与历史指标口径一致；
     # UI 展示仍返回原始 rag_answer（含免责声明与来源标注）。
     eval_answer = strip_disclaimer(strip_source_tags(rag_answer))
-    evaluation_result = evaluate_answer(
-        query,
-        eval_answer,
-        ground_truth,
-        retrieved_context,
-        resources=resources,
-        judge_model=judge_model,
-    )
+    details = {}
+    if scoring_mode == "fixed":
+        fixed = evaluate_fixed_answer(case, rag_answer, retrieved_context)
+        evaluation_result = fixed["metrics"]
+        details = fixed["details"]
+    else:
+        evaluation_result = evaluate_answer(
+            query, eval_answer, ground_truth, retrieved_context,
+            resources=resources, judge_model=judge_model,
+        )
 
     return {
+        "case_id": case.get("id"),
+        "disease": case.get("disease"),
+        "dimension": case.get("dimension"),
         "query": query,
         "ground_truth": ground_truth,
         "rag_ans": rag_answer,
         "eval_result": evaluation_result,
+        "retrieved_context": retrieved_context,
+        "details": details,
+        "scoring_mode": scoring_mode,
+        "status": "judge_failed" if evaluation_result.get("_error") else "ok",
+        "error": evaluation_result.get("_error"),
+        "elapsed_seconds": round(time.perf_counter()-started, 3),
     }

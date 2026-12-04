@@ -51,12 +51,9 @@ MEDICAL_INTENT_DIMENSIONS = [
 PARENT_SEPARATOR = "\n\n---\n\n"
 
 
-def rewrite_query(query: str, history: Optional[List[Dict]], resources: AppResources) -> Tuple[str, str]:
-    """医疗场景 Query 改写：口语→标准术语、多轮补全，并识别意图维度。
-
-    返回 (rewritten_query, intent_dimension)。
-    intent_dimension ∈ MEDICAL_INTENT_DIMENSIONS；无法判定时回退 "其他"。
-    """
+def _request_query_rewrite(
+    query: str, history: Optional[List[Dict]], resources: AppResources, *, clarify: bool = False,
+) -> str:
     history_text = ""
     if history:
         # 取最近若干条历史做指代消解：窗口过小会丢失原始疾病名，导致后续检索跑偏
@@ -82,30 +79,53 @@ def rewrite_query(query: str, history: Optional[List[Dict]], resources: AppResou
 【历史对话】：
 {history_text if history_text else "无"}
 
-【用户原问题】：{query}
+【用户原问题】：{query}"""
+
+    if clarify:
+        rewrite_prompt += """
+
+【交互问答】
+- 先判断是否缺少理解当前问题所必需的信息。病名和所问维度明确的一般知识问题直接检索；能从上文确定的指代也直接检索。
+- 若用户在咨询自身症状，且缺少会影响理解问题的描述，或无法确定短句所指的疾病或症状，先用日常语言问一到两个最关键的问题。不重复问已经给出的信息，不问无关的身份信息，不在追问里给出诊断或用药建议。
+- 如用户在回答上一轮追问，把其明确提供的信息和原始问题合在检索式中，保留原有诉求。用户另起话题时，按新问题处理。用户说不知道或不愿回答时，不再追问同一信息，以已知内容检索。
+- 需要追问时填写 clarification_questions，rewritten_query 留空，intent_dimension 填“其他”。可以检索时 clarification_questions 填空列表，并提供非空检索式。只输出 JSON 对象。
+{"rewritten_query": "", "intent_dimension": "其他", "clarification_questions": ["主要是哪里疼？", "持续多久了？"]}
+"""
+    else:
+        rewrite_prompt += """
 
 只输出 JSON，不要解释，格式：
-{{"rewritten_query": "改写后的医学检索式", "intent_dimension": "维度"}}"""
+{"rewritten_query": "改写后的医学检索式", "intent_dimension": "维度"}"""
 
+    response = resources.client_ai.chat.completions.create(
+        model=QUERY_REWRITE_MODEL_NAME,
+        messages=[{"role": "user", "content": rewrite_prompt}],
+        temperature=0.1,
+    )
+    return response.choices[0].message.content.strip()
+
+
+def rewrite_query(query: str, history: Optional[List[Dict]], resources: AppResources) -> Tuple[str, str]:
+    """医疗场景 Query 改写，返回检索式与意图维度。"""
     try:
-        response = resources.client_ai.chat.completions.create(
-            model=QUERY_REWRITE_MODEL_NAME,
-            messages=[{"role": "user", "content": rewrite_prompt}],
-            temperature=0.1,
-        )
-        content = response.choices[0].message.content.strip()
-        return _parse_rewrite_json(content)
+        return _parse_rewrite_json(_request_query_rewrite(query, history, resources))
     except Exception:
         return query, "其他"
+
+
+def _decode_rewrite_json(content: str) -> dict:
+    if content.startswith("```"):
+        content = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", content).strip()
+    parsed = json.loads(content)
+    if not isinstance(parsed, dict):
+        raise ValueError("检索改写结果必须为 JSON 对象")
+    return parsed
 
 
 def _parse_rewrite_json(content: str) -> Tuple[str, str]:
     """从改写模型输出解析 (rewritten_query, intent_dimension)，失败时回退。"""
     try:
-        text = content
-        if text.startswith("```"):
-            text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
-        parsed = json.loads(text)
+        parsed = _decode_rewrite_json(content)
         rewritten = str(parsed.get("rewritten_query", "")).strip()
         intent = str(parsed.get("intent_dimension", "其他")).strip()
         if intent not in MEDICAL_INTENT_DIMENSIONS:
@@ -114,6 +134,25 @@ def _parse_rewrite_json(content: str) -> Tuple[str, str]:
     except Exception:
         # 退化：模型直接输出纯文本检索式，意图归其他
         return (content.strip(), "其他")
+
+
+def _plan_chat_query(
+    query: str, history: Optional[List[Dict]], resources: AppResources,
+) -> Tuple[Tuple[str, str], List[str]]:
+    parsed = _decode_rewrite_json(_request_query_rewrite(query, history, resources, clarify=True))
+    questions = parsed.get("clarification_questions")
+    if not isinstance(questions, list) or len(questions) > 2 or any(
+        not isinstance(question, str) or not question.strip().endswith(("？", "?"))
+        for question in questions
+    ):
+        raise ValueError("澄清结果必须为最多两个问题组成的列表")
+    if questions:
+        return ("", "其他"), list(dict.fromkeys(question.strip() for question in questions))
+    search_query = parsed.get("rewritten_query")
+    if not isinstance(search_query, str) or not search_query.strip():
+        raise ValueError("直接检索需要非空检索式")
+    intent = parsed.get("intent_dimension")
+    return (search_query.strip(), intent if intent in MEDICAL_INTENT_DIMENSIONS else "其他"), []
 
 
 def _parse_dimension(child: str) -> Optional[str]:
@@ -215,7 +254,7 @@ def rerank_parents(
 def build_messages(query: str, context: str, history: Optional[List[Dict]]) -> List[Dict[str, str]]:
     messages: List[Dict[str, str]] = [{"role": "system", "content": MEDICAL_SYSTEM_PROMPT}]
     if history:
-        messages.extend(history[-8:])
+        messages.extend({"role": message["role"], "content": message["content"]} for message in history[-8:])
     messages.append({"role": "user", "content": f"参考内容：\n{context}\n\n当前问题：{query}"})
     return messages
 
@@ -226,12 +265,14 @@ def prepare_context(
     knowledge_base: KnowledgeBase,
     collection,
     history: Optional[List[Dict]] = None,
+    *,
+    rewrite: Optional[Tuple[str, str]] = None,
 ) -> Tuple[str, str, List[str]]:
     """返回 (改写后的检索式, 拼接后的上下文, 最终采用的父块列表)。
 
     父块列表用于前端做来源溯源：答案中的 `[来源: 疾病名·字段]` 可映射回原始卡片。
     """
-    search_query, intent = rewrite_query(query, history, resources)
+    search_query, intent = rewrite if rewrite is not None else rewrite_query(query, history, resources)
     parent_dims = retrieve_chunk_records(query, search_query, resources, knowledge_base, collection)
     all_parents = list(parent_dims.keys())
 
@@ -278,6 +319,8 @@ def rag_pipeline_stream(
     collection,
     history: Optional[List[Dict]] = None,
     answer_model: str = DEFAULT_ANSWER_MODEL_NAME,
+    *,
+    clarify: bool = False,
 ) -> Tuple[Iterable[Tuple[str, str]], str, List[str]]:
     """流式生成，返回 (事件流, 拼接后的上下文, 最终采用的父块列表)。
 
@@ -285,16 +328,31 @@ def rag_pipeline_stream(
     - "reasoning"：思维链，仅用于前端展示——不进入答案上下文、不进入对话历史；
     - "content"：正式回答内容。
 
-    答案生成与原项目完全一致（同一 prepare_context、同一 build_messages、
-    temperature=0.3 的单次调用），思维链来自一次**相互独立**的额外调用：
+    clarify=True 时，改写模型也判断信息是否足够。需要澄清时只返回追问，等待补充后再检索。
+    常规答案生成使用同一 prepare_context、同一 build_messages、
+    temperature=0.3 的单次调用。思维链来自一次**相互独立**的额外调用：
     以 enable_thinking=True 请求同一份 messages，只取 reasoning_content，
     模型一旦开始产出正文立即中断并关闭连接（其正文被丢弃）。两次调用互不可见，
     因此思维链不可能条件化答案；思维链调用失败时静默降级为只出答案。
     """
+    rewrite = None
+    if clarify:
+        try:
+            rewrite, questions = _plan_chat_query(query, history, resources)
+        except Exception:
+            return iter([("content", "暂时无法处理这条消息，请稍后重新发送。")]), "", []
+        if questions:
+            return iter([("content", "\n\n".join(questions))]), "", []
     _, final_context_text, final_parents = prepare_context(
-        query, resources, knowledge_base, collection, history
+        query, resources, knowledge_base, collection, history, rewrite=rewrite,
     )
     messages = build_messages(query, final_context_text, history)
+    if clarify:
+        messages[0]["content"] += (
+            "\n用户回复追问时，请结合原始诉求和用户明确补充的信息回答。"
+            "若关键信息仍不足，说明无法针对个人情况判断，仅提供有资料支持的一般知识。"
+            "不要把检索到的疾病当作用户的诊断，也不要提供个人用药方案。"
+        )
 
     def stream_generator():
         # 阶段 1：思维链（独立调用，只展示、不进答案上下文）
